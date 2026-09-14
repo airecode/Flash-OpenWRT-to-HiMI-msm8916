@@ -312,6 +312,26 @@ Set a password in LuCI first.
 
 ---
 
+## 8. Going further
+
+Once the stick is flashed and reachable, these guides cover the things people actually want
+from it next. All were done on real hardware on OpenWrt 25.12.5, target `msm89xx/msm8916`.
+
+| Guide | What it covers |
+|---|---|
+| [docs/wifi-client-wan.md](docs/wifi-client-wan.md) | Use the WiFi radio as a **client uplink (WAN)** instead of an AP — including the 802.11w/PMF trap that makes a client link associate and then drop itself, route metrics for SIM/WiFi failover, and the subnet-collision check |
+| [docs/luci-and-sms.md](docs/luci-and-sms.md) | LuCI, the modem's AT ports, why `sms_tool` and the packaged SMS frontends **cannot work here**, and a working SMS web UI via ModemManager |
+| [docs/zerotier.md](docs/zerotier.md) | Install **ZeroTier** and its LuCI app, plus why C++ packages fail on this out-of-tree target and how to get the missing toolchain libraries |
+
+Two findings from those pages are worth knowing even if you read nothing else:
+
+- **WiFi client mode needs `encryption 'psk2'` and `ieee80211w '0'`.** The WCNSS driver
+  cannot install an IGTK, so any mode negotiating PMF — including `sae` and `sae-mixed` —
+  associates and then deauthenticates *itself*. WPA3 is not usable in client mode here.
+- **`apk` has two traps on this target.** `apk search` silently ignores untrusted feeds, so
+  a package can be missing from search yet install fine; and `apk add --force-broken-world`
+  prints `OK` while installing nothing. Always confirm with `apk list --installed`.
+
 ## Repository layout
 
 ```
@@ -326,6 +346,15 @@ scripts/
 reference/
   stock-gpt-rawprogram0.xml   stock Android partition table, for reference
 screenshots/
+docs/
+  wifi-client-wan.md   use the WiFi radio as a client uplink (WAN)
+  luci-and-sms.md      LuCI, the modem AT ports, and SMS via ModemManager
+  zerotier.md          ZeroTier, and the apk/toolchain-library problem
+packages/
+  luci-app-smsmm/      SMS web UI for this stick (ModemManager-backed)
+    files/             the five files, laid out as they install under /
+    install.sh         device-side installer
+    tests/             node harness; runs without hardware
 ```
 
 Device images are deliberately **not** in this repo — they are multi-GB and contain

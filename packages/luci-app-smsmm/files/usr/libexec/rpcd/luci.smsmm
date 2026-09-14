@@ -1,0 +1,300 @@
+#!/bin/sh
+# rpcd backend for luci-app-smsmm - SMS via ModemManager (mmcli)
+#
+# Written for the UF02 4G stick (msm89xx/msm8916). Its modem exposes
+# WWAN-subsystem AT ports (/dev/wwan0at*) rather than ttyUSB, and sms_tool's
+# recv/status reopen those ports and fail with EBADF, so all messaging here
+# goes through ModemManager instead.
+#
+# Client input is never interpolated into a command unvalidated:
+#   - phone numbers must match ^\+?[0-9]{3,20}$
+#   - message bodies are passed as a file, never on the command line
+#   - SMS references must be an integer index or a ModemManager SMS D-Bus path
+
+. /usr/share/libubox/jshn.sh
+
+MMCLI=/usr/bin/mmcli
+BODYDIR=/var/run/luci-smsmm
+
+fail() {
+	json_init
+	json_add_boolean ok 0
+	json_add_string error "$1"
+	json_dump
+	exit 0
+}
+
+# Resolve the first modem index ModemManager knows about.
+modem_index() (
+	local json path
+	json="$($MMCLI -L -J 2>/dev/null)"
+	[ -n "$json" ] || return 1
+	json_init
+	json_load "$json" 2>/dev/null || return 1
+	json_select "modem-list" 2>/dev/null || return 1
+	json_get_var path 1
+	[ -n "$path" ] || return 1
+	echo "${path##*/}"
+)
+
+# Validate a phone number: digits, with at most one leading '+'.
+valid_number() {
+	local digits="${1#+}"
+	[ -n "$digits" ] || return 1
+	[ -z "$(printf '%s' "$digits" | tr -d '0-9')" ] || return 1
+	[ ${#digits} -ge 3 ] && [ ${#digits} -le 20 ]
+}
+
+# Validate an SMS reference: bare integer index, or a ModemManager SMS path.
+valid_smsref() {
+	local tail="$1"
+	case "$1" in
+		"") return 1 ;;
+		/org/freedesktop/ModemManager1/SMS/*) tail="${1##*/}" ;;
+		*/*) return 1 ;;
+	esac
+	[ -n "$tail" ] || return 1
+	[ -z "$(printf '%s' "$tail" | tr -d '0-9')" ]
+}
+
+# ---------------------------------------------------------------- status
+
+do_status() {
+	local idx json state reason sim signal oper reg imei ready
+
+	idx="$(modem_index)" || fail "ModemManager reports no modem"
+
+	json="$($MMCLI -m "$idx" -J 2>/dev/null)"
+	[ -n "$json" ] || fail "could not query modem $idx"
+
+	json_init
+	json_load "$json" 2>/dev/null || fail "unparsable mmcli output"
+
+	json_select modem 2>/dev/null || fail "unexpected mmcli output"
+
+	if json_select generic 2>/dev/null; then
+		json_get_var state state
+		json_get_var reason "state-failed-reason"
+		json_get_var sim sim
+		if json_select "signal-quality" 2>/dev/null; then
+			json_get_var signal value
+			json_select ..
+		fi
+		json_select ..
+	fi
+
+	if json_select 3gpp 2>/dev/null; then
+		json_get_var oper "operator-name"
+		json_get_var reg "registration-state"
+		json_get_var imei imei
+		json_select ..
+	fi
+
+	# Messaging is only usable once the modem is enabled or registered.
+	ready=0
+	case "$state" in
+		enabled|registered|connected|searching) ready=1 ;;
+	esac
+
+	json_init
+	json_add_boolean ok 1
+	json_add_int modem "$idx"
+	json_add_string state "${state:---}"
+	json_add_string failed_reason "${reason:---}"
+	json_add_string sim "${sim:---}"
+	json_add_string signal "${signal:---}"
+	json_add_string operator "${oper:---}"
+	json_add_string registration "${reg:---}"
+	json_add_string imei "${imei:---}"
+	json_add_boolean messaging_ready "$ready"
+	json_dump
+}
+
+# ------------------------------------------------------------------ list
+
+# Print one JSON object for the given SMS reference. Runs in a subshell so its
+# jshn document never disturbs the caller's.
+sms_object() (
+	local ref="$1" sjson number text ts state pdu
+
+	sjson="$($MMCLI -s "$ref" -J 2>/dev/null)"
+	[ -n "$sjson" ] || return 1
+
+	json_init
+	json_load "$sjson" 2>/dev/null || return 1
+	json_select sms 2>/dev/null || return 1
+
+	if json_select content 2>/dev/null; then
+		json_get_var number number
+		json_get_var text text
+		json_select ..
+	fi
+	if json_select properties 2>/dev/null; then
+		json_get_var state state
+		json_get_var pdu "pdu-type"
+		json_get_var ts timestamp
+		json_select ..
+	fi
+
+	json_init
+	json_add_string path "$ref"
+	json_add_string index "${ref##*/}"
+	json_add_string number "${number:---}"
+	json_add_string text "$text"
+	json_add_string timestamp "${ts:---}"
+	json_add_string state "${state:---}"
+	json_add_string pdu_type "${pdu:---}"
+	json_dump
+)
+
+# Print the newline-separated list of SMS D-Bus paths.
+sms_refs() (
+	local json k ref
+	json="$1"
+	json_init
+	json_load "$json" 2>/dev/null || return 1
+	json_select "modem.messaging.sms" 2>/dev/null || {
+		json_select modem 2>/dev/null || return 0
+		json_select messaging 2>/dev/null || return 0
+		json_select sms 2>/dev/null || return 0
+	}
+	json_get_keys k
+	for i in $k; do
+		json_get_var ref "$i"
+		[ -n "$ref" ] && echo "$ref"
+	done
+)
+
+do_list() {
+	local idx json ref obj n=0 out=""
+
+	idx="$(modem_index)" || fail "ModemManager reports no modem"
+
+	json="$($MMCLI -m "$idx" --messaging-list-sms -J 2>&1)"
+	case "$json" in
+		error:*) fail "${json#error: }" ;;
+	esac
+	[ -n "$json" ] || fail "no response from mmcli"
+
+	# Build the envelope by hand: each element is produced by jshn separately.
+	for ref in $(sms_refs "$json"); do
+		obj="$(sms_object "$ref")" || continue
+		[ -n "$obj" ] || continue
+		if [ -n "$out" ]; then
+			out="$out,$obj"
+		else
+			out="$obj"
+		fi
+		n=$((n+1))
+	done
+
+	printf '{"ok":true,"count":%d,"messages":[%s]}\n' "$n" "$out"
+}
+
+# ------------------------------------------------------------------ send
+
+do_send() {
+	local number="$1" text="$2" idx out path rc body
+
+	valid_number "$number" || fail "invalid phone number"
+	[ -n "$text" ] || fail "message body is empty"
+	[ ${#text} -le 1600 ] || fail "message too long (max 1600 characters)"
+
+	idx="$(modem_index)" || fail "ModemManager reports no modem"
+
+	mkdir -p "$BODYDIR" 2>/dev/null
+	chmod 700 "$BODYDIR" 2>/dev/null
+	body="$BODYDIR/body.$$"
+	printf '%s' "$text" > "$body" || fail "could not stage message body"
+
+	# The body goes in via file so it never touches the command line.
+	out="$($MMCLI -m "$idx" \
+		--messaging-create-sms="number=$number" \
+		--messaging-create-sms-with-text="$body" 2>&1)"
+	rc=$?
+	rm -f "$body"
+
+	case "$out" in
+		error:*) fail "${out#error: }" ;;
+	esac
+	[ $rc -eq 0 ] || fail "could not create message"
+
+	path="$(printf '%s' "$out" | tr -c 'A-Za-z0-9/_.-' '\n' \
+		| grep -m1 '^/org/freedesktop/ModemManager1/SMS/')"
+	[ -n "$path" ] || fail "message created but its reference was not returned"
+
+	out="$($MMCLI -s "$path" --send 2>&1)"
+	rc=$?
+	case "$out" in
+		error:*) fail "${out#error: }" ;;
+	esac
+	[ $rc -eq 0 ] || fail "message created but sending failed"
+
+	json_init
+	json_add_boolean ok 1
+	json_add_string path "$path"
+	json_add_string message "sent"
+	json_dump
+}
+
+# ---------------------------------------------------------------- delete
+
+do_delete() {
+	local ref="$1" idx out rc
+
+	valid_smsref "$ref" || fail "invalid message reference"
+	idx="$(modem_index)" || fail "ModemManager reports no modem"
+
+	out="$($MMCLI -m "$idx" --messaging-delete-sms="$ref" 2>&1)"
+	rc=$?
+	case "$out" in
+		error:*) fail "${out#error: }" ;;
+	esac
+	[ $rc -eq 0 ] || fail "could not delete message"
+
+	json_init
+	json_add_boolean ok 1
+	json_add_string message "deleted"
+	json_dump
+}
+
+# ------------------------------------------------------------------- main
+
+case "$1" in
+	list)
+		json_init
+		json_add_object "status"
+		json_close_object
+		json_add_object "list_sms"
+		json_close_object
+		json_add_object "send_sms"
+			json_add_string "number" "string"
+			json_add_string "text" "string"
+		json_close_object
+		json_add_object "delete_sms"
+			json_add_string "ref" "string"
+		json_close_object
+		json_dump
+		;;
+	call)
+		read -r input
+		[ -n "$input" ] || input='{}'
+		json_init
+		json_load "$input" 2>/dev/null
+
+		case "$2" in
+			status)   do_status ;;
+			list_sms) do_list ;;
+			send_sms)
+				json_get_var _number number
+				json_get_var _text text
+				do_send "$_number" "$_text"
+				;;
+			delete_sms)
+				json_get_var _ref ref
+				do_delete "$_ref"
+				;;
+			*) fail "unknown method" ;;
+		esac
+		;;
+esac

@@ -1,0 +1,21 @@
+{
+	"luci-app-smsmm": {
+		"description": "Read and send SMS through ModemManager",
+		"read": {
+			"ubus": {
+				"luci.smsmm": [
+					"status",
+					"list_sms"
+				]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.smsmm": [
+					"send_sms",
+					"delete_sms"
+				]
+			}
+		}
+	}
+}
