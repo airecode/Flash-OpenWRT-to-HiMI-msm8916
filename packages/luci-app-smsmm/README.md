@@ -122,11 +122,14 @@ Verified on real hardware: ubus registration and all four methods, the live `sta
 payload, structured error handling, and rejection of command-injection and path-traversal
 attempts in `send_sms`/`delete_sms`.
 
-**Not yet verified against a live SIM.** `sms_object()` parses `content.{number,text}` and
-`properties.{state,pdu-type,timestamp}` from `mmcli -s <path> -J`; those field names come
-from the ModemManager API rather than from observed output on this modem. If message rows
-come back blank once a SIM is in, that parser is the place to look — please open an issue
-with the output of `mmcli -s /org/freedesktop/ModemManager1/SMS/1 -J`.
+**Verified against a live SIM** as well: with a card inserted and the modem registered,
+`status` reports `messaging_ready: true`, and `list_sms` returns real messages with
+`number`, `text`, `timestamp`, `state` and `pdu_type` all parsed correctly from
+`mmcli -s <path> -J`.
+
+Sending has not been exercised end-to-end (no message was actually transmitted during
+testing), so `send_sms` is the one path still unproven on hardware. Its validation and
+error handling are tested; what's untested is a real delivery.
 
 ## Credits
 

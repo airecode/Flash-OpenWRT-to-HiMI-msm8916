@@ -321,6 +321,7 @@ from it next. All were done on real hardware on OpenWrt 25.12.5, target `msm89xx
 |---|---|
 | [docs/wifi-client-wan.md](docs/wifi-client-wan.md) | Use the WiFi radio as a **client uplink (WAN)** instead of an AP — including the 802.11w/PMF trap that makes a client link associate and then drop itself, route metrics for SIM/WiFi failover, and the subnet-collision check |
 | [docs/luci-and-sms.md](docs/luci-and-sms.md) | LuCI, the modem's AT ports, why `sms_tool` and the packaged SMS frontends **cannot work here**, and a working SMS web UI via ModemManager |
+| [docs/wifi-ap-or-client.md](docs/wifi-ap-or-client.md) | Switch the radio between **access point** (SIM as uplink) and **WiFi client** (upstream as uplink) with one command — plus the SIM cold-boot and `ipv4v6` traps |
 | [docs/zerotier.md](docs/zerotier.md) | Install **ZeroTier** and its LuCI app, plus why C++ packages fail on this out-of-tree target and how to get the missing toolchain libraries |
 
 Two findings from those pages are worth knowing even if you read nothing else:
@@ -328,6 +329,9 @@ Two findings from those pages are worth knowing even if you read nothing else:
 - **WiFi client mode needs `encryption 'psk2'` and `ieee80211w '0'`.** The WCNSS driver
   cannot install an IGTK, so any mode negotiating PMF — including `sae` and `sae-mixed` —
   associates and then deauthenticates *itself*. WPA3 is not usable in client mode here.
+- **The radio cannot be an AP and a client at once.** `iw phy phy0 info` says
+  `interface combinations are not supported`, so the stick is a hotspot *or* a WiFi-uplink
+  client, never a repeater. `packages/wifi-mode/wifi-mode` flips between the two.
 - **`apk` has two traps on this target.** `apk search` silently ignores untrusted feeds, so
   a package can be missing from search yet install fine; and `apk add --force-broken-world`
   prints `OK` while installing nothing. Always confirm with `apk list --installed`.
@@ -347,6 +351,7 @@ reference/
   stock-gpt-rawprogram0.xml   stock Android partition table, for reference
 screenshots/
 docs/
+  wifi-ap-or-client.md switch between access-point and client-uplink modes
   wifi-client-wan.md   use the WiFi radio as a client uplink (WAN)
   luci-and-sms.md      LuCI, the modem AT ports, and SMS via ModemManager
   zerotier.md          ZeroTier, and the apk/toolchain-library problem
@@ -355,6 +360,8 @@ packages/
     files/             the five files, laid out as they install under /
     install.sh         device-side installer
     tests/             node harness; runs without hardware
+  wifi-mode/
+    wifi-mode          switch radio0 between access point and client uplink
 ```
 
 Device images are deliberately **not** in this repo — they are multi-GB and contain

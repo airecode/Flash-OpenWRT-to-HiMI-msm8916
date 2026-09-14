@@ -3,6 +3,7 @@
 # them to CRLF - and busybox ash fails on a script with \r in it
 # ("bad interpreter", "not found" on every line).
 *.sh            text eol=lf
+packages/wifi-mode/wifi-mode                       text eol=lf
 packages/luci-app-smsmm/files/usr/libexec/rpcd/*   text eol=lf
 packages/luci-app-smsmm/files/**/*.js              text eol=lf
 packages/luci-app-smsmm/files/**/*.json            text eol=lf

@@ -1,0 +1,208 @@
+#!/bin/sh
+# wifi-mode - switch radio0 between access point and station (client) uplink.
+#
+# The WCN3620 radio on this stick reports "interface combinations are not
+# supported", so it can be an AP or a client, never both. This flips between
+# the two and points the default route at whichever uplink applies:
+#
+#   ap    radio serves clients on br-lan; uplink is the SIM modem
+#   sta   radio joins an upstream network as the uplink; SIM stays as backup
+#
+# usage:
+#   wifi-mode ap
+#   wifi-mode sta [ssid] [key]      ssid/key update the stored upstream creds
+#   wifi-mode status
+#
+# Config lives in two wifi-iface sections, wireless.ap0 and wireless.sta0.
+# Exactly one is enabled at a time, so each keeps its own SSID and key.
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+RELOAD_WAIT=12
+
+die() { echo "wifi-mode: $*" >&2; exit 1; }
+
+need_sections() {
+	[ -n "$(uci -q get wireless.ap0)" ]  || die "wireless.ap0 missing - run the setup in docs/wifi-ap-or-client.md"
+	[ -n "$(uci -q get wireless.sta0)" ] || die "wireless.sta0 missing - run the setup in docs/wifi-ap-or-client.md"
+	[ -n "$(uci -q get network.wwan)" ]  || die "network.wwan missing - the client uplink interface is not defined"
+}
+
+current_mode() {
+	if [ "$(uci -q get wireless.ap0.disabled)" = "0" ]; then
+		echo ap
+	elif [ "$(uci -q get wireless.sta0.disabled)" = "0" ]; then
+		echo sta
+	else
+		echo none
+	fi
+}
+
+uplink_line() {
+	ip -4 route | awk '/^default/ { print; exit }'
+}
+
+# ModemManager renumbers the modem on every reset, so never assume index 0.
+modem_index() {
+	mmcli -L 2>/dev/null | sed -n 's|.*/Modem/\([0-9]\+\).*|\1|p' | head -1
+}
+
+modem_signal() {
+	local idx
+	idx="$(modem_index)"
+	[ -n "$idx" ] || { echo "no modem object"; return; }
+	mmcli -m "$idx" 2>/dev/null | grep -ao 'signal quality: [0-9]*%' | head -1
+}
+
+show_status() {
+	local mode nd
+	mode="$(current_mode)"
+	echo "mode:      $mode"
+
+	case "$mode" in
+		ap)
+			echo "ap ssid:   $(uci -q get wireless.ap0.ssid)"
+			nd=phy0-ap0
+			printf 'bridged:   '
+			if [ -e /sys/class/net/br-lan/lower_$nd ]; then echo "yes (br-lan)"; else echo "NO - clients will not get DHCP"; fi
+			;;
+		sta)
+			echo "upstream:  $(uci -q get wireless.sta0.ssid)"
+			nd=phy0-sta0
+			printf 'wwan:      '
+			ubus call network.interface.wwan status 2>/dev/null \
+				| grep -q '"up": true' && echo up || echo down
+			;;
+	esac
+
+	printf 'radio dev: '
+	[ -n "$nd" ] && [ -e "/sys/class/net/$nd" ] && echo "$nd present" || echo "${nd:-none} absent"
+
+	printf 'modem:     '
+	if ubus call network.interface.modem status 2>/dev/null | grep -q '"up": true'; then
+		echo "up ($(modem_signal))"
+	else
+		echo "down ($(ubus call network.interface.modem status 2>/dev/null | grep -o 'MM_[A-Z_]*' | head -1))"
+	fi
+
+	local up
+	up="$(uplink_line)"
+	echo "uplink:    ${up:-none}"
+}
+
+apply() {
+	wifi reload >/dev/null 2>&1
+	sleep 3
+}
+
+# Poll until an interface reports up, rather than guessing with a fixed sleep -
+# association plus DHCP can take well over ten seconds.
+wait_iface() {
+	local name="$1" secs="${2:-45}" i=0
+	while [ $i -lt "$secs" ]; do
+		if ubus call "network.interface.$name" status 2>/dev/null | grep -q '"up": true'; then
+			echo "  $name up after ${i}s"
+			return 0
+		fi
+		sleep 3
+		i=$((i + 3))
+	done
+	echo "  $name still down after ${secs}s"
+	return 1
+}
+
+set_ap() {
+	uci set wireless.ap0.disabled='0'
+	uci set wireless.sta0.disabled='1'
+	# No station netdev exists in this mode, so stop netifd retrying wwan, and
+	# put its metric back above the modem's in case it ever does come up.
+	uci set network.wwan.auto='0'
+	uci set network.wwan.metric='20'
+	# SIM is the only uplink here.
+	uci set network.modem.metric='10'
+	uci set network.modem.auto='1'
+	uci commit wireless
+	uci commit network
+
+	echo "switching to access point..."
+	ifdown wwan >/dev/null 2>&1
+	apply
+	ifup modem >/dev/null 2>&1
+	wait_iface modem 45 || true
+
+	# This modem only reads the SIM during a cold init. If it lost the card
+	# (after an mmcli reset, a ModemManager restart, or a hot swap) no amount
+	# of ifup brings it back - only a reboot does.
+	if ! ubus call network.interface.modem status 2>/dev/null | grep -q '"up": true'; then
+		case "$(ubus call network.interface.modem status 2>/dev/null | grep -o 'MM_[A-Z_]*' | head -1)" in
+			*SIM_MISSING*)
+				echo
+				echo "NOTE: modem reports SIM_MISSING. This modem only detects the SIM on a"
+				echo "      cold boot - if the card is physically inserted, reboot:  reboot"
+				;;
+		esac
+	fi
+}
+
+set_sta() {
+	local ssid="$1" key="$2"
+
+	if [ -n "$ssid" ]; then
+		uci set wireless.sta0.ssid="$ssid"
+		[ -n "$key" ] && uci set wireless.sta0.key="$key"
+	fi
+
+	case "$(uci -q get wireless.sta0.ssid)" in
+		CHANGEME*|"")
+			die "upstream SSID not set. Run: wifi-mode sta '<ssid>' '<key>'"
+			;;
+	esac
+
+	uci set wireless.sta0.disabled='0'
+	uci set wireless.ap0.disabled='1'
+	# WiFi uplink preferred; SIM stays up as backup on a higher metric.
+	uci set network.wwan.auto='1'
+	uci set network.wwan.metric='10'
+	uci set network.modem.metric='20'
+	uci commit wireless
+	uci commit network
+
+	echo "switching to client (station)..."
+	apply
+	ifup wwan >/dev/null 2>&1
+	wait_iface wwan 45 || true
+
+	# Keep the SIM up as a backup route on the higher metric. Without this the
+	# modem simply stays down and there is no failover at all.
+	uci set network.modem.auto='1'
+	uci commit network
+	ifup modem >/dev/null 2>&1
+	if ! wait_iface modem 40; then
+		echo "  note: no cellular backup right now. If it reports SIM_MISSING the card"
+		echo "        is only re-read at cold init - reboot to get the SIM back."
+	fi
+}
+
+case "$1" in
+	ap)
+		need_sections
+		set_ap
+		echo
+		show_status
+		;;
+	sta|client)
+		need_sections
+		set_sta "$2" "$3"
+		echo
+		show_status
+		;;
+	status|"")
+		need_sections
+		show_status
+		;;
+	-h|--help|help)
+		sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+		;;
+	*)
+		die "unknown argument '$1' - try: wifi-mode ap | sta | status"
+		;;
+esac

@@ -11,6 +11,12 @@ Everything below was done on real hardware: `generic-uf02`, OpenWrt 25.12.5, tar
 > then immediately drop itself unless you disable 802.11w. That single setting is the
 > difference between "works" and "silently reconnects forever".
 
+> **The radio cannot be an AP and a client at the same time** — `iw phy phy0 info` reports
+> `interface combinations are not supported`. Following this page gives up WiFi for local
+> clients. If you want to flip between the two setups, use
+> [wifi-ap-or-client.md](wifi-ap-or-client.md) and the `wifi-mode` script instead of
+> editing config by hand.
+
 ## 1. Create the station interface
 
 `wwan` is the conventional name for a WiFi-client uplink on OpenWrt. It is a DHCP client
