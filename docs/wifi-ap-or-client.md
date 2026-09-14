@@ -199,8 +199,18 @@ warmup, not a fault. Send more than two.
 Write **LF** line endings. busybox ash cannot run a script containing `\r` and fails with
 a misleading `syntax error: unexpected "elif"`. The repo's `.gitattributes` pins LF for
 `*.sh` and this script, but an editor or a Python rewrite can still reintroduce CRLF —
-check before copying to the stick:
+check it.
+
+On the stick — busybox here has no `od`, but it does have `awk`:
 
 ```bash
-od -An -tx1 wifi-mode | tr ' ' '\n' | grep -c '^0d'     # must be 0
+awk '/\r/ { n++ } END { print n+0 }' /usr/bin/wifi-mode    # must be 0
 ```
+
+On the Windows host, before copying:
+
+```bash
+od -An -tx1 wifi-mode | tr ' ' '\n' | grep -c '^0d'        # must be 0
+```
+
+To strip them: `tr -d '\r' < wifi-mode > tmp && mv tmp wifi-mode`
